@@ -1,8 +1,8 @@
 //! Wasmtime error classification for the script runtime.
 //!
 //! Every wasmtime call a script-runtime run makes — instantiation,
-//! the two `alloc` calls, and `execute` — can fail on a resource cap,
-//! and each one goes through [`classify_error`] with the [`Phase`] it
+//! `_initialize`, the two `alloc` calls, and `execute` — can fail on
+//! a resource cap, and each one goes through [`classify_error`] with the [`Phase`] it
 //! was in. A cap trip comes back as [`ScriptRunError::Cap`], a typed
 //! value only the host constructs from what wasmtime and the store's
 //! own limiter and fuel meter report, so the dispatch entry
@@ -15,9 +15,9 @@
 //! [`ScriptRunError::Failed`] carrying its text.
 //!
 //! Fuel is recognised by the typed `OutOfFuel` trap at any phase: in
-//! `execute`, in `alloc`, or in the module's `start` function at
-//! instantiation. The memory limit is recognised at instantiation
-//! only, from the limiter having refused an allocation before any
+//! `execute`, in `alloc`, in `_initialize`, or in the module's `start`
+//! function at instantiation. The memory limit is recognised at
+//! instantiation only, from the limiter having refused an allocation before any
 //! guest code ran: a declared minimum past the cap is refused by the
 //! limiter while the memory is being created, before the `start`
 //! function, and fails instantiation with a plain error. The caller
@@ -37,6 +37,9 @@ use std::fmt;
 pub(crate) enum Phase {
     /// `instantiate_async`, which runs the module's `start` function.
     Instantiate,
+    /// The guest's `_initialize` export, called once after
+    /// instantiation when the module has one.
+    Initialize,
     /// The guest's `alloc` export, for the named payload.
     Alloc(&'static str),
     /// The guest's `execute` export.
@@ -47,6 +50,7 @@ impl fmt::Display for Phase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Instantiate => f.write_str("at instantiate"),
+            Self::Initialize => f.write_str("in _initialize"),
             Self::Alloc(what) => write!(f, "in alloc {what}"),
             Self::Execute => f.write_str("in execute"),
         }
@@ -169,6 +173,7 @@ pub(crate) fn classify_error(
     }
     ScriptRunError::Failed(match phase {
         Phase::Instantiate => format!("script runtime instantiation failed: {chain}"),
+        Phase::Initialize => format!("script runtime _initialize failed: {chain}"),
         Phase::Alloc(what) => format!("alloc {what}: {chain}"),
         Phase::Execute => format!("script runtime trapped: {chain}"),
     })
@@ -181,8 +186,9 @@ mod tests {
     use super::*;
     use crate::kernel::RuntimeLimits;
 
-    const PHASES: [Phase; 4] = [
+    const PHASES: [Phase; 5] = [
         Phase::Instantiate,
+        Phase::Initialize,
         Phase::Alloc("source"),
         Phase::Alloc("args"),
         Phase::Execute,
@@ -270,7 +276,12 @@ mod tests {
     /// whatever the caller reports about the limiter.
     #[test]
     fn a_refusal_types_nothing_after_instantiation() {
-        for phase in [Phase::Alloc("source"), Phase::Alloc("args"), Phase::Execute] {
+        for phase in [
+            Phase::Initialize,
+            Phase::Alloc("source"),
+            Phase::Alloc("args"),
+            Phase::Execute,
+        ] {
             let err = wasmtime::Error::msg("memory limit");
             let got = classify_error(&err, phase, &limits(), true);
             assert!(matches!(got, ScriptRunError::Failed(_)), "{phase}: {got:?}");
@@ -284,6 +295,7 @@ mod tests {
         let err = wasmtime::Error::msg("root cause").context("outer");
         let expect = |phase: Phase| match phase {
             Phase::Instantiate => "script runtime instantiation failed: outer | root cause",
+            Phase::Initialize => "script runtime _initialize failed: outer | root cause",
             Phase::Alloc("source") => "alloc source: outer | root cause",
             Phase::Alloc(_) => "alloc args: outer | root cause",
             Phase::Execute => "script runtime trapped: outer | root cause",

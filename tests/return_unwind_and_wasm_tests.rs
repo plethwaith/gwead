@@ -904,3 +904,257 @@ async fn huge_alloc_pointer_fails_the_step_without_panicking_the_host() {
         "the error should say what the guest did: {msg}"
     );
 }
+
+// A module is, per the WASI application ABI, a command (it exports
+// `_start`) or a reactor (it may export `_initialize`, which the host
+// calls once, first). The WAT below spells the export names literally
+// because it stands for a guest.
+
+/// A reactor whose `_initialize` guards itself: it traps when it has
+/// run before and otherwise marks the module ready. `run` traps until
+/// the module is ready.
+const GUARDED_REACTOR: &str = r#"(module
+    (global $ready (mut i32) (i32.const 0))
+    (func (export "_initialize")
+      (if (global.get $ready) (then unreachable))
+      (global.set $ready (i32.const 1)))
+    (func (export "run")
+      (if (i32.eqz (global.get $ready)) (then unreachable))))"#;
+
+/// `register_wasm_module`, into a kernel the caller keeps, so a refused
+/// registration can be inspected for what it left behind.
+fn register_wasm_module_into(k: &mut Kernel, wat: &str) -> Result<(), KernelError> {
+    k.register_plugin(wasm_manifest(
+        "p",
+        one_module("m", wat),
+        vec![step("exec", "wasm", json!({ "module": "m" }))],
+    ))
+}
+
+/// A refused registration committed nothing: the plugin is unknown
+/// and none of its actions exist.
+fn assert_nothing_registered(k: &Kernel, what: &str) {
+    assert!(!k.registry().has_plugin("p"), "{what}: plugin registered");
+    assert!(
+        k.registry().action_names("p").is_empty(),
+        "{what}: actions remain"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_step_initializes_a_reactor_once_before_its_entry() {
+    let kernel = boot(vec![wasm_manifest(
+        "p",
+        one_module("m", GUARDED_REACTOR),
+        vec![step("exec", "wasm", json!({ "module": "m" }))],
+    )]);
+    run(&kernel, "p")
+        .await
+        .expect("`_initialize` runs once, before `run`");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wasm_initialize_tripping_fuel_budget_names_the_cap() {
+    let kernel = boot_with_limits(
+        vec![wasm_manifest(
+            "p",
+            one_module(
+                "m",
+                r#"(module (func (export "_initialize") (loop $l br $l)) (func (export "run")))"#,
+            ),
+            vec![step("exec", "wasm", json!({ "module": "m" }))],
+        )],
+        RuntimeLimits::default().with_fuel_budget(100_000),
+    );
+    let msg = run(&kernel, "p")
+        .await
+        .expect_err("must trip fuel budget")
+        .to_string();
+    assert!(
+        msg.contains("exhausted its fuel budget (100000 units) during '_initialize'"),
+        "error should name the fuel cap and the phase: {msg}"
+    );
+}
+
+/// A command may be used by `wasm` steps: each calls one entry per
+/// fresh instance, `_start` or another export. `_initialize` is never
+/// an entry, since the host calls it before the entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_module_runs_as_a_wasm_step() {
+    const COMMAND: &str = r#"(module
+        (global $n (mut i32) (i32.const 0))
+        (func (export "_start")
+          (if (global.get $n) (then unreachable))
+          (global.set $n (i32.const 1)))
+        (func (export "run")
+          (if (global.get $n) (then unreachable))
+          (global.set $n (i32.const 1))))"#;
+    let kernel = boot(vec![wasm_manifest(
+        "p",
+        one_module("m", COMMAND),
+        vec![
+            step("default_entry", "wasm", json!({ "module": "m" })),
+            step(
+                "start_entry",
+                "wasm",
+                json!({ "module": "m", "entry": "_start" }),
+            ),
+        ],
+    )]);
+    run(&kernel, "p")
+        .await
+        .expect("a command module runs, one entry per instance");
+
+    let kernel = boot(vec![wasm_manifest(
+        "p",
+        one_module("m", GUARDED_REACTOR),
+        vec![step(
+            "exec",
+            "wasm",
+            json!({ "module": "m", "entry": "_initialize" }),
+        )],
+    )]);
+    let msg = run(&kernel, "p")
+        .await
+        .expect_err("`_initialize` is not an entry")
+        .to_string();
+    assert!(
+        msg.contains(
+            "wasm step: module 'm': '_initialize' is not an entry: the host calls it before the entry"
+        ),
+        "{msg}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_exporting_both_start_and_initialize_is_refused_at_registration() {
+    let mut k = Kernel::boot(KernelConfig::default()).expect("kernel boot");
+    let err = register_wasm_module_into(
+        &mut k,
+        r#"(module (func (export "_start")) (func (export "_initialize")) (func (export "run")))"#,
+    )
+    .expect_err("both exports are refused");
+    assert!(
+        matches!(&err, KernelError::Validation(msg) if msg
+            == "Plugin 'p' wasm_module 'm': exports both `_start` and `_initialize`; a module is a WASI command or a reactor, not both"),
+        "{err:?}"
+    );
+    assert_nothing_registered(&k, "both exports");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_initialize_that_is_not_a_nullary_function_is_refused_at_registration() {
+    let cases = [
+        (
+            "a parameter",
+            r#"(func (export "_initialize") (param i32))"#,
+        ),
+        (
+            "a result",
+            r#"(func (export "_initialize") (result i32) (i32.const 0))"#,
+        ),
+        (
+            "a global",
+            r#"(global (export "_initialize") i32 (i32.const 0))"#,
+        ),
+        ("a memory", r#"(memory (export "_initialize") 1)"#),
+        ("a table", r#"(table (export "_initialize") 1 funcref)"#),
+        ("a tag", r#"(tag (export "_initialize"))"#),
+    ];
+    for (what, export) in cases {
+        let mut k = Kernel::boot(KernelConfig::default()).expect("kernel boot");
+        let wat = format!(r#"(module {export} (func (export "run")))"#);
+        let err = register_wasm_module_into(&mut k, &wat)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a non-nullary `_initialize` must be refused"));
+        assert!(
+            matches!(&err, KernelError::Validation(msg) if msg
+                == "Plugin 'p' wasm_module 'm': its `_initialize` export must be a function with no parameters and no results"),
+            "{what}: {err:?}"
+        );
+        assert_nothing_registered(&k, what);
+    }
+}
+
+/// A script-runtime manifest (the shape of `hostile_alloc_runtime`)
+/// whose module is `wat`, registered as the `lua` runtime.
+fn script_runtime_manifest(name: &str, wat: &str) -> String {
+    json!({
+        "name": name,
+        "version": "0.0.0-test",
+        "description": "A script runtime built from a WAT module.",
+        "permissions": ["provide:step_type:script:lua"],
+        "wasmModules": { "runtime": {"base64": wat_module_base64(wat)} },
+        "stepTypeImpls": [
+            {"stepType": "script", "matches": "lua", "wasmModule": "runtime"}
+        ],
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_module_is_refused_as_a_script_runtime() {
+    let cases = [
+        ("a function", r#"(func (export "_start"))"#),
+        (
+            "a global",
+            r#"(global (export "_start") i32 (i32.const 0))"#,
+        ),
+    ];
+    for (what, export) in cases {
+        let wat = format!(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "alloc") (param i32) (result i32) (i32.const 0))
+                 (func (export "execute") (param i32 i32 i32 i32) (result i32) (i32.const 1))
+                 {export})"#
+        );
+        let mut k = Kernel::boot(KernelConfig::default().trusting_step_type_provider("rt"))
+            .expect("kernel boot");
+        let err = k
+            .register_plugin_from_json(&script_runtime_manifest("rt", &wat))
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a command cannot be a script runtime"));
+        assert!(
+            matches!(&err, KernelError::Validation(msg) if msg
+                == "Plugin 'rt' wasm_module 'runtime': exports `_start`, so it is a WASI command, but a `kind: \"wasm\"` step type impl needs a reactor: the host calls its `alloc` and `execute` exports after instantiation"),
+            "{what}: {err:?}"
+        );
+        assert!(!k.registry().has_plugin("rt"), "{what}: plugin registered");
+        assert!(
+            k.registry().action_names("rt").is_empty(),
+            "{what}: actions remain"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reactor_script_runtime_is_initialized_before_alloc() {
+    let wat = r#"(module
+        (memory (export "memory") 1)
+        (global $ready (mut i32) (i32.const 0))
+        (func (export "_initialize")
+          (if (global.get $ready) (then unreachable))
+          (global.set $ready (i32.const 1)))
+        (func (export "alloc") (param i32) (result i32)
+          (if (i32.eqz (global.get $ready)) (then unreachable))
+          (i32.const 0))
+        (func (export "execute") (param i32 i32 i32 i32) (result i32) (i32.const 1)))"#;
+    let mut k = Kernel::boot(KernelConfig::default().trusting_step_type_provider("rt"))
+        .expect("kernel boot");
+    k.register_plugin_from_json(&script_runtime_manifest("rt", wat))
+        .expect("a reactor registers as a script runtime");
+    k.register_plugin(manifest(
+        "p",
+        vec![step(
+            "code",
+            "script",
+            json!({ "language": "lua", "source": "return 1" }),
+        )],
+    ))
+    .expect("register");
+    let kernel = k.into_arc();
+    run(&kernel, "p")
+        .await
+        .expect("`_initialize` ran before the first `alloc`");
+}

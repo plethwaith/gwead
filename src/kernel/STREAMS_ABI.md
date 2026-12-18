@@ -104,6 +104,29 @@ implementation details.
   receiver). One direction per handle — the reverse call returns
   `DIRECTION_MISMATCH`.
 
+## Guest exports
+
+A script-runtime module exports:
+
+- `memory`, the linear memory the host writes the script source and
+  arguments into.
+- `alloc(len: i32) -> i32`, which returns a pointer to `len` writable
+  bytes in `memory`. The host calls it twice per run, once for the
+  script source and once for the arguments, and writes each payload at
+  the pointer it returns.
+- `execute(src_ptr: i32, src_len: i32, args_ptr: i32, args_len: i32) ->
+  i32`, which returns 1 for success, with the result set through
+  `host_set_result`, and anything else for failure, with the message
+  set through `host_set_error`.
+- Optionally, `_initialize`, a function with no parameters and no
+  results.
+
+Each run instantiates the module afresh, then calls `_initialize` if it
+is exported, then `alloc` for the source, `alloc` for the arguments, and
+`execute`. A module that exports `_start` is a WASI command rather than
+a reactor and is refused at registration, as is one that exports both
+`_start` and `_initialize`.
+
 ## Host functions (wasm imports, `"gwead@1"` module)
 
 The complete script-runtime import set for ABI 1. This list is pinned
