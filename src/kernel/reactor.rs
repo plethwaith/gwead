@@ -41,7 +41,7 @@ pub(crate) fn check_exports(
     if behind_wasm_impl && start.is_some() {
         return Err(format!(
             "exports `{START}`, so it is a WASI command, but a `kind: \"wasm\"` step type impl \
-             needs a reactor: the host calls its `alloc` and `execute` exports after instantiation"
+             needs a reactor: the host calls its `alloc` and `execute` exports one after another"
         ));
     }
     Ok(())

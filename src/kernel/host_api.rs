@@ -2440,10 +2440,10 @@ fn step_wasm<'a>(
         // globals and segments and by its `start` function, and a
         // reactor's `_initialize` spends it as well, so all three
         // calls (instantiation, `_initialize`, the entry) are
-        // classified. The memory cap is not named:
-        // during the entry a `memory.grow` past the cap answers -1 to
-        // the module rather than trapping, so whatever trap follows
-        // is the module's own; at instantiation a declared minimum
+        // classified. The memory cap is not named: during
+        // `_initialize` or the entry a `memory.grow` past the cap
+        // answers -1 to the module rather than trapping, so whatever
+        // trap follows is the module's own; at instantiation a declared minimum
         // past the cap fails instantiation, and that is the `wasm`
         // step's own plain failure naming the module (see
         // `ResourceViolation::MemoryLimit`).

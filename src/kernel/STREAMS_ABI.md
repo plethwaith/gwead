@@ -125,7 +125,8 @@ Each run instantiates the module afresh, then calls `_initialize` if it
 is exported, then `alloc` for the source, `alloc` for the arguments, and
 `execute`. A module that exports `_start` is a WASI command rather than
 a reactor and is refused at registration, as is one that exports both
-`_start` and `_initialize`.
+`_start` and `_initialize`, or one whose `_initialize` is not a
+function with no parameters and no results.
 
 ## Host functions (wasm imports, `"gwead@1"` module)
 

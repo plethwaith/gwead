@@ -11,9 +11,9 @@
 //! Module layout:
 //!
 //! - `step_script` — the `script` step type dispatch entry
-//! - `run_script_runtime` — instantiates a script-runtime wasm module
-//!   and runs a script through its `_initialize` (if exported) and
-//!   `execute` entry points
+//! - `run_script_runtime` — instantiates a script-runtime wasm module,
+//!   calls its `_initialize` if it exports one, and runs a script
+//!   through its `execute` entry point
 //! - `store_data` — `ScriptRuntimeStoreData` + [`wasmtime::ResourceLimiter`]
 //!   impl + per-call helpers (`bail_host_call`, `truncate_for_log`)
 //! - `parent_context` — `ScriptRuntimeParentContext` snapshot the
@@ -416,7 +416,7 @@ async fn execute_in_store(
     // denial when the module's declared minimum memory exceeds the
     // configured cap, and fuel exhaustion when the module's `start`
     // function consumes the budget before `execute` is reached. Every
-    // wasmtime call from here on (`_initialize`, both `alloc` calls,
+    // guest call from here on (`_initialize`, both `alloc` calls,
     // and `execute`) is classified the same way, with its
     // phase and what the limiter and the fuel meter say, so a cap is
     // typed wherever it trips.
@@ -1850,7 +1850,7 @@ mod step_script_tests {
     }
 
     /// A reactor: `_initialize` runs `init_body`, `alloc` traps until
-    /// the module's `$ready` word is set, and `execute` runs
+    /// the module's `$ready` global is set, and `execute` runs
     /// `execute_body`. `imports` are extra import lines.
     fn reactor_guest(imports: &str, init_body: &str, execute_body: &str) -> Vec<u8> {
         let m = crate::kernel::abi::ABI_MODULE;
@@ -1959,6 +1959,12 @@ mod step_script_tests {
         const EXIT: &str =
             r#"(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))"#;
         let cases = [
+            (
+                "_initialize, status 0",
+                reactor_guest(EXIT, "(call $exit (i32.const 0))", "(i32.const 1)"),
+                "script runtime _initialize failed:",
+                "Exited with i32 exit status 0",
+            ),
             (
                 "_initialize, status 3",
                 reactor_guest(
