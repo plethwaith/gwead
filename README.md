@@ -15,6 +15,10 @@ embedders depend on Gwead, never the reverse.
 
 ## Status
 
+**0.3.1 — dependency security fixes.** The API is unchanged from 0.3.0;
+the minimum wasmtime, wasmtime-wasi and serde_json versions rise past
+published advisories.
+
 **0.3.0 — a chosen public API, without wasmtime.** Breaking for embedders
 (the Rust API is now the listing in [`public-api.txt`](public-api.txt),
 wasmtime is private, the MSRV is 1.95) and for guests (the ABI import
