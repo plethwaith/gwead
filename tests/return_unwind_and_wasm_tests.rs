@@ -998,7 +998,7 @@ async fn wasm_initialize_that_traps_fails_the_step_naming_the_module() {
 
 /// A command may be used by `wasm` steps: each calls one entry per
 /// fresh instance, `_start` or another export. `_initialize` is never
-/// an entry, since the host calls it before the entry.
+/// an entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_module_runs_as_a_wasm_step() {
     const COMMAND: &str = r#"(module
@@ -1039,9 +1039,7 @@ async fn a_command_module_runs_as_a_wasm_step() {
         .expect_err("`_initialize` is not an entry")
         .to_string();
     assert!(
-        msg.contains(
-            "wasm step: module 'm': '_initialize' is not an entry: the host calls it before the entry"
-        ),
+        msg.contains("wasm step: module 'm': '_initialize' is not an entry"),
         "{msg}"
     );
 }
@@ -1097,7 +1095,7 @@ async fn an_initialize_that_is_not_a_nullary_function_is_refused_at_registration
 }
 
 /// A script-runtime manifest (the shape of `hostile_alloc_runtime`)
-/// whose module is `wat`, registered as the `lua` runtime.
+/// whose module is `wat`, declared as the `lua` runtime.
 fn script_runtime_manifest(name: &str, wat: &str) -> String {
     json!({
         "name": name,
@@ -1146,7 +1144,8 @@ async fn a_command_module_is_refused_as_a_script_runtime() {
             "{what}: actions remain"
         );
         // The refusal left no `script:lua` impl behind: a reactor
-        // runtime registers under the same name.
+        // runtime registers under the same plugin name and `script:lua`
+        // slot.
         k.register_plugin_from_json(&script_runtime_manifest("rt", SCRIPT_REACTOR))
             .unwrap_or_else(|e| panic!("{what}: the refusal left residue: {e:?}"));
     }
@@ -1193,7 +1192,9 @@ async fn a_plugin_may_pair_a_script_runtime_with_a_command_for_its_wasm_steps() 
 
 /// A module that breaks two rules gets the first rule's refusal: both
 /// exports, then a non-nullary `_initialize`, then a command behind a
-/// `kind: "wasm"` impl.
+/// `kind: "wasm"` impl. Only two cases: the last two rules need
+/// `_initialize` and `_start` respectively, so a module breaking both
+/// exports both and meets the first rule.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_both_exports_refusal_comes_before_the_other_two() {
     const BOTH: &str = "Plugin '{}' wasm_module '{}': exports both `_start` and `_initialize`; \

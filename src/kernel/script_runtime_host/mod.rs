@@ -416,10 +416,10 @@ async fn execute_in_store(
     // denial when the module's declared minimum memory exceeds the
     // configured cap, and fuel exhaustion when the module's `start`
     // function consumes the budget before `execute` is reached. Every
-    // guest call from here on (`_initialize`, both `alloc` calls,
-    // and `execute`) is classified the same way, with its
-    // phase and what the limiter and the fuel meter say, so a cap is
-    // typed wherever it trips.
+    // later guest call (`_initialize`, both `alloc` calls, and
+    // `execute`) is classified the same way, with its phase and what
+    // the limiter and the fuel meter say, so a cap is typed wherever
+    // it trips.
     let instance = match linker.instantiate_async(&mut *store, runtime_module).await {
         Ok(instance) => instance,
         Err(e) => return Err(classify_from_store(&*store, &e, Phase::Instantiate, limits)),

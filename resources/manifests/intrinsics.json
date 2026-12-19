@@ -253,7 +253,7 @@
           "entry": {
             "type": "string",
             "default": "run",
-            "description": "Entry function name. Typed `() -> ()` — no args, no return, no host imports; modules must be self-contained. `_initialize` is refused: the host calls it before the entry."
+            "description": "Entry function name. Typed `() -> ()` — no args, no return, no host imports; modules must be self-contained. `_initialize` is refused."
           }
         }
       },

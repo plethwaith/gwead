@@ -2,8 +2,8 @@
 //!
 //! Every wasmtime call a script-runtime run makes — instantiation,
 //! `_initialize`, the two `alloc` calls, and `execute` — can fail on
-//! a resource cap, and each one goes through [`classify_error`] with the [`Phase`] it
-//! was in. A cap trip comes back as [`ScriptRunError::Cap`], a typed
+//! a resource cap, and each one goes through [`classify_error`] with
+//! the [`Phase`] it was in. A cap trip comes back as [`ScriptRunError::Cap`], a typed
 //! value only the host constructs from what wasmtime and the store's
 //! own limiter and fuel meter report, so the dispatch entry
 //! (`step_script`) records a `ResourceViolation` from it without
@@ -17,8 +17,8 @@
 //! Fuel is recognised by the typed `OutOfFuel` trap at any phase: in
 //! `execute`, in `alloc`, in `_initialize`, or in the module's `start`
 //! function at instantiation. The memory limit is recognised at
-//! instantiation only, from the limiter having refused an allocation before any
-//! guest code ran: a declared minimum past the cap is refused by the
+//! instantiation only, from the limiter having refused an allocation
+//! before any guest code ran: a declared minimum past the cap is refused by the
 //! limiter while the memory is being created, before the `start`
 //! function, and fails instantiation with a plain error. The caller
 //! establishes "before any guest code ran" from the fuel meter, which
