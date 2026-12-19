@@ -101,9 +101,9 @@
 //! a command behind a `kind: "wasm"` step type impl: a script runtime
 //! must be a reactor, since the kernel calls its `alloc` and
 //! `execute` exports one after another. A `wasm` step may run a
-//! command: it calls exactly one entry per instance, `_start` or
-//! another export the step names other than `_initialize`, which it
-//! refuses.
+//! command: it calls exactly one entry per instance, the export the
+//! step names (`_start` included); a step that names `_initialize`
+//! fails when it runs.
 //!
 //! ## Fuel
 //!

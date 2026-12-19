@@ -1191,11 +1191,11 @@ async fn a_plugin_may_pair_a_script_runtime_with_a_command_for_its_wasm_steps() 
 }
 
 /// A module that breaks two rules gets the first rule's refusal: both
-/// exports, then a non-nullary `_initialize`, then a command behind a
-/// `kind: "wasm"` impl. Only two cases: the last two rules need
-/// `_initialize` and `_start` respectively, so a module that breaks both
-/// of them exports `_start` and `_initialize`, and the first rule
-/// refuses it.
+/// exports, then an `_initialize` that is not a `() -> ()` function,
+/// then a command behind a `kind: "wasm"` impl. Only two cases: the
+/// last two rules need `_initialize` and `_start` respectively, so a
+/// module that breaks both of them exports `_start` and `_initialize`,
+/// and the first rule refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_both_exports_refusal_comes_before_the_other_two() {
     const BOTH: &str = "Plugin '{}' wasm_module '{}': exports both `_start` and `_initialize`; \
