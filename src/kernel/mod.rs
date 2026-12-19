@@ -27,6 +27,7 @@ pub(crate) mod invoke;
 mod manifest_schema;
 pub mod native_impls;
 pub mod permissions;
+pub(crate) mod reactor;
 pub mod registry;
 pub(crate) mod resource_budget;
 pub mod runtime;
@@ -2456,7 +2457,8 @@ impl Kernel {
         //
         // Path-based modules are rejected: the kernel has no
         // manifest-resource-directory resolver, so only the inline
-        // form is loadable.
+        // form is loadable. Each module is also checked against the
+        // WASI command/reactor rules (`reactor::check_exports`).
         use base64::Engine as _;
         let mut compiled_wasm: Vec<(String, std::sync::Arc<Module>)> = Vec::new();
         for (module_name, spec) in &manifest.wasm_modules {
@@ -2481,6 +2483,15 @@ impl Kernel {
             let module = Module::new(self.runtime.engine(), &bytes).map_err(|e| {
                 KernelError::Validation(format!(
                     "Plugin '{plugin_name}' wasm_module '{module_name}': compile failed: {e}"
+                ))
+            })?;
+            let behind_wasm_impl = manifest.step_type_impls.iter().any(|i| {
+                matches!(i.kind, types::StepTypeImplKind::Wasm)
+                    && i.wasm_module.as_deref() == Some(module_name.as_str())
+            });
+            reactor::check_exports(&module, behind_wasm_impl).map_err(|text| {
+                KernelError::Validation(format!(
+                    "Plugin '{plugin_name}' wasm_module '{module_name}': {text}"
                 ))
             })?;
             compiled_wasm.push((module_name.clone(), std::sync::Arc::new(module)));

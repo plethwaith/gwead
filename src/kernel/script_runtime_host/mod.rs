@@ -11,8 +11,9 @@
 //! Module layout:
 //!
 //! - `step_script` — the `script` step type dispatch entry
-//! - `run_script_runtime` — instantiates a script-runtime wasm module
-//!   and runs a script through its `execute` entry point
+//! - `run_script_runtime` — instantiates a script-runtime wasm module,
+//!   calls its `_initialize` if it exports one, and runs a script
+//!   through its `execute` entry point
 //! - `store_data` — `ScriptRuntimeStoreData` + [`wasmtime::ResourceLimiter`]
 //!   impl + per-call helpers (`bail_host_call`, `truncate_for_log`)
 //! - `parent_context` — `ScriptRuntimeParentContext` snapshot the
@@ -381,9 +382,10 @@ pub(crate) async fn run_script_runtime(
 }
 
 /// Run the guest in `store`: apply the invocation's caps, instantiate
-/// `runtime_module`, hand it `source` and `args_json`, call `execute`,
-/// and read back what it set. The store outlives the run so the
-/// caller can read what the guest was told.
+/// `runtime_module`, call its `_initialize` if it exports one, hand it
+/// `source` and `args_json`, call `execute`, and read back what it
+/// set. The store outlives the run so the caller can read what the
+/// guest was told.
 async fn execute_in_store(
     store: &mut wasmtime::Store<ScriptRuntimeStoreData>,
     linker: &wasmtime::Linker<ScriptRuntimeStoreData>,
@@ -414,13 +416,19 @@ async fn execute_in_store(
     // denial when the module's declared minimum memory exceeds the
     // configured cap, and fuel exhaustion when the module's `start`
     // function consumes the budget before `execute` is reached. Every
-    // wasmtime call from here on is classified the same way, with its
-    // phase and what the limiter and the fuel meter say, so a cap is
-    // typed wherever it trips.
+    // later guest call (`_initialize`, both `alloc` calls, and
+    // `execute`) is classified the same way, with its phase and what
+    // the limiter and the fuel meter say, so a cap is typed wherever
+    // it trips.
     let instance = match linker.instantiate_async(&mut *store, runtime_module).await {
         Ok(instance) => instance,
         Err(e) => return Err(classify_from_store(&*store, &e, Phase::Instantiate, limits)),
     };
+
+    // A reactor's `_initialize`, once, before any other export.
+    crate::kernel::reactor::initialize(&mut *store, &instance)
+        .await
+        .map_err(|e| classify_from_store(&*store, &e, Phase::Initialize, limits))?;
 
     // Get the alloc and execute exports
     let alloc_fn = instance
@@ -1840,6 +1848,163 @@ mod step_script_tests {
             }
         }
     }
+
+    /// A reactor: `_initialize` runs `init_body`, `alloc` traps until
+    /// the module's `$ready` global is set, and `execute` runs
+    /// `execute_body`. `imports` are extra import lines.
+    fn reactor_guest(imports: &str, init_body: &str, execute_body: &str) -> Vec<u8> {
+        let m = crate::kernel::abi::ABI_MODULE;
+        let wat = format!(
+            r#"
+            (module
+              (import "{m}" "host_set_result" (func $host_set_result (param i32 i32)))
+              (import "{m}" "host_set_error" (func $host_set_error (param i32 i32)))
+              {imports}
+              (memory (export "memory") 1)
+              (data (i32.const 0) "null")
+              (global $ready (mut i32) (i32.const 0))
+              (global $next (mut i32) (i32.const 32))
+              (func (export "_initialize")
+                {init_body})
+              (func (export "alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (if (i32.eqz (global.get $ready)) (then unreachable))
+                global.get $next
+                local.set $ptr
+                global.get $next
+                local.get $len
+                i32.add
+                global.set $next
+                local.get $ptr)
+              (func (export "execute") (param i32 i32 i32 i32) (result i32)
+                {execute_body})
+            )
+            "#
+        );
+        wat::parse_str(&wat).expect("wat parses")
+    }
+
+    /// The `_initialize` of a toolchain that guards it: it traps when
+    /// run a second time and otherwise marks the module ready.
+    const GUARDED_INIT: &str = "(if (global.get $ready) (then unreachable)) \
+                                (global.set $ready (i32.const 1))";
+    const SET_NULL: &str = "(call $host_set_result (i32.const 0) (i32.const 4)) (i32.const 1)";
+
+    /// A reactor's `_initialize` runs before the first `alloc`, and
+    /// once per run: the second run on the same state is a fresh
+    /// instance with its own guard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reactor_is_initialized_once_before_its_other_exports() {
+        let mut state = state(
+            reactor_guest("", GUARDED_INIT, SET_NULL),
+            tokio_util::sync::CancellationToken::new(),
+            Default::default(),
+        );
+        for round in 1..=2 {
+            let result = run(&mut state).await;
+            assert!(result.is_ok(), "run {round}: {result:?}");
+        }
+    }
+
+    /// A reactor whose `_initialize` spins runs out of fuel there, and
+    /// the failure text says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fuel_exhausted_in_initialize_reports_the_fuel_cap() {
+        assert_fuel_cap(
+            reactor_guest("", "(loop $spin (br $spin))", "(i32.const 1)"),
+            "in _initialize",
+        )
+        .await;
+    }
+
+    /// A trap in `_initialize`, a host import's error in it, and a
+    /// refused `memory.grow` followed by a trap are the guest's own
+    /// failure, never a cap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_initialize_is_the_guests_own_failure() {
+        const GROW: &str = "(drop (memory.grow (i32.const 2048)))";
+        const HOST_ERROR: &str = "(call $host_set_error (i32.const -1) (i32.const 1))";
+        let cases = [
+            ("trap", "unreachable".to_string()),
+            ("host error", HOST_ERROR.to_string()),
+            (
+                "refused grow, then trap",
+                format!("{GROW} (drop (i32.div_s (i32.const 1) (i32.const 0)))"),
+            ),
+        ];
+        for (name, init) in cases {
+            let mut state = state(
+                reactor_guest("", &init, "(i32.const 1)"),
+                tokio_util::sync::CancellationToken::new(),
+                Default::default(),
+            );
+            let result = run(&mut state).await;
+            assert!(
+                matches!(&result, Err(StepError::Failed(text))
+                    if text.starts_with("script runtime _initialize failed:")),
+                "{name}: {result:?}"
+            );
+            assert!(
+                state.resource_violation.is_none(),
+                "{name}: {:?}",
+                state.resource_violation
+            );
+        }
+    }
+
+    /// A guest that calls `proc_exit` has produced no result, whatever
+    /// its status, from `_initialize` or from `execute`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_exits_has_failed_whatever_its_status() {
+        const EXIT: &str =
+            r#"(import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))"#;
+        let cases = [
+            (
+                "_initialize, status 0",
+                reactor_guest(EXIT, "(call $exit (i32.const 0))", "(i32.const 1)"),
+                "script runtime _initialize failed:",
+                "Exited with i32 exit status 0",
+            ),
+            (
+                "_initialize, status 3",
+                reactor_guest(
+                    EXIT,
+                    "(call $exit (i32.const 3)) unreachable",
+                    "(i32.const 1)",
+                ),
+                "script runtime _initialize failed:",
+                "Exited with i32 exit status 3",
+            ),
+            (
+                "execute, status 0",
+                reactor_guest(
+                    EXIT,
+                    "(global.set $ready (i32.const 1))",
+                    "(call $exit (i32.const 0)) (i32.const 1)",
+                ),
+                "script runtime trapped:",
+                "Exited with i32 exit status 0",
+            ),
+        ];
+        for (name, guest, prefix, status) in cases {
+            let mut state = state(
+                guest,
+                tokio_util::sync::CancellationToken::new(),
+                Default::default(),
+            );
+            let result = run(&mut state).await;
+            assert!(
+                matches!(&result, Err(StepError::Failed(text))
+                    if text.starts_with(prefix) && text.contains(status)),
+                "{name}: {result:?}"
+            );
+            assert!(
+                state.resource_violation.is_none(),
+                "{name}: {:?}",
+                state.resource_violation
+            );
+        }
+    }
 }
 
 /// Narrow a resolution context's `secrets` object down to `allowed`.
@@ -2008,8 +2173,7 @@ mod abi_alignment_tests {
              wasm that targets this ABI"
         );
 
-        // Build a minimal wat that imports every name + an exported
-        // `_start` so wasmtime treats it as valid. Each import's
+        // Build a minimal wat that imports every name. Each import's
         // signature here matches the registration in
         // `imports/{result,streams,invoke,call_result}.rs` —
         // mismatched signatures fail at linker.instantiate.
@@ -2039,8 +2203,7 @@ mod abi_alignment_tests {
                 (func (result i32)))
               (import "{m}" "host_call_result_read"
                 (func (param i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (func (export "_start")))
+              (memory (export "memory") 1))
         "#
         );
         let wasm = wat::parse_str(&wat).expect("wat parses");

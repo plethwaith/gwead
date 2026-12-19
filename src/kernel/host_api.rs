@@ -361,11 +361,11 @@ impl StepTypeAccess {
 pub(crate) enum ResourceViolation {
     /// A `script` interpreter sub-instance consumed its
     /// [`RuntimeLimits::fuel_budget`](super::RuntimeLimits::fuel_budget):
-    /// in `execute`, in `alloc`, or in its `start` function at
-    /// instantiation. `detail` names the step, the budget, and the
-    /// phase. (A `wasm` step
-    /// runs under the same budget but reports its trap as the step's
-    /// own failure, naming the cap in the message.)
+    /// in `execute`, in `alloc`, in `_initialize`, or in its `start`
+    /// function at instantiation. `detail` names the step, the budget,
+    /// and the phase. (A `wasm` step runs under the same budget but
+    /// reports its trap as the step's own failure, naming the cap in
+    /// the message.)
     FuelExhausted { budget: u64, detail: String },
     /// A `script` interpreter sub-instance declared more linear memory
     /// than
@@ -2331,12 +2331,14 @@ super::resource_budget::impl_budget_limiter!(WasmStoreLimits, budget);
 /// Looks up the pre-compiled `Arc<Module>` keyed by
 /// `(plugin_name, module)` from the kernel registry (populated at
 /// `register_plugin` time from `manifest.wasm_modules`), instantiates
-/// in a fresh `Store<()>` with an empty linker, and calls the entry
-/// function typed `() -> ()`. Returns `Value::Null` on success.
+/// in a fresh `Store` with an empty linker, calls the module's
+/// `_initialize` if it exports one, then calls the entry function
+/// typed `() -> ()`. Returns `Value::Null` on success.
 ///
 /// The entry function ABI is fixed: no args, no return value, no host
 /// imports. Modules must be self-contained (typically compiled with
-/// `--target wasm32-unknown-unknown`).
+/// `--target wasm32-unknown-unknown`). A command module's `_start` may
+/// be the entry; `_initialize` may not.
 fn step_wasm<'a>(
     ex: &'a mut ExecutionState,
     params: &'a Value,
@@ -2355,6 +2357,11 @@ fn step_wasm<'a>(
             .and_then(|v| v.as_str())
             .unwrap_or("run")
             .to_string();
+        if entry == super::reactor::INITIALIZE {
+            return Err(StepError::Failed(format!(
+                "wasm step: module '{module_name}': '{entry}' is not an entry"
+            )));
+        }
 
         let kernel = match ex.kernel.clone().and_then(|w| w.upgrade()) {
             Some(k) => k,
@@ -2428,13 +2435,15 @@ fn step_wasm<'a>(
         // WHERE execution was when the meter ran dry, which a module
         // author debugging a near-miss budget wants. Fuel is spent at
         // instantiation too, by the initialisation of the module's
-        // globals and segments and by its `start` function, so both
-        // calls are classified. The memory cap is not named:
-        // during the entry a `memory.grow` past the cap answers -1 to
-        // the module rather than trapping, so whatever trap follows
-        // is the module's own; at instantiation a declared minimum
-        // past the cap fails instantiation, and that is the `wasm`
-        // step's own plain failure naming the module (see
+        // globals and segments and by its `start` function, and a
+        // reactor's `_initialize` spends it as well, so all three
+        // calls (instantiation, `_initialize`, the entry) are
+        // classified. The memory cap is not named: during
+        // `_initialize` or the entry a `memory.grow` past the cap
+        // answers -1 to the module rather than trapping, so whatever
+        // trap follows is the module's own; at instantiation a declared
+        // minimum past the cap fails instantiation, and that is the
+        // `wasm` step's own plain failure naming the module (see
         // `ResourceViolation::MemoryLimit`).
         let failed = |e: wasmtime::Error, when: &str, plain: &str| {
             if super::script_runtime_host::is_out_of_fuel(&e) {
@@ -2452,6 +2461,10 @@ fn step_wasm<'a>(
             .instantiate_async(&mut store, &module)
             .await
             .map_err(|e| failed(e, "at instantiation", "instantiation failed"))?;
+
+        super::reactor::initialize(&mut store, &instance)
+            .await
+            .map_err(|e| failed(e, "during '_initialize'", "trapped during '_initialize'"))?;
 
         let entry_fn = instance
             .get_typed_func::<(), ()>(&mut store, &entry)

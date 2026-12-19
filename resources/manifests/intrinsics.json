@@ -253,7 +253,7 @@
           "entry": {
             "type": "string",
             "default": "run",
-            "description": "Entry function name. Typed `() -> ()` — no args, no return, no host imports; modules must be self-contained."
+            "description": "Entry function name. Typed `() -> ()` — no args, no return, no host imports; modules must be self-contained. A step naming `_initialize` fails before the module is instantiated."
           }
         }
       },

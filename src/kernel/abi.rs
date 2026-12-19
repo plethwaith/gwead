@@ -87,6 +87,24 @@
 //! - `gc`: struct and array types and their operations, `i31`, and `ref.cast`
 //! - `gc_types`: the garbage-collected reference types, such as `externref` and `anyref`
 //!
+//! ## Module initialisation
+//!
+//! Guests follow the WASI application ABI's two kinds of module. A
+//! module that exports `_start` is a command; any other module is a
+//! reactor, and may export `_initialize`, a function with no
+//! parameters and no results. For a reactor that exports it, the
+//! kernel calls `_initialize` once per instance, after instantiation
+//! and before any other export, under the run's fuel budget.
+//!
+//! Registration refuses a module that exports both `_start` and
+//! `_initialize`, one whose `_initialize` is not such a function, and
+//! a command behind a `kind: "wasm"` step type impl: a script runtime
+//! must be a reactor, since the kernel calls its `alloc` and
+//! `execute` exports one after another. A `wasm` step may run a
+//! command: it calls exactly one entry per instance, the export the
+//! step names (`_start` included); a step that names `_initialize`
+//! fails when it runs.
+//!
 //! ## Fuel
 //!
 //! Each guest run (a `script` interpreter run or a `wasm` step) gets
@@ -111,7 +129,8 @@
 //!
 //! Instantiation can consume fuel too: the module's `start` function,
 //! and wasmtime's initialisation of its globals, tables and data
-//! segments.
+//! segments. So does a reactor's `_initialize`, which runs under the
+//! same budget.
 
 /// The current wasm ABI version.
 ///
